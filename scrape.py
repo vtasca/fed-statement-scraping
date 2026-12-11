@@ -38,10 +38,28 @@ def write_most_recent_date(file_path, date):
         f.write(date)
 
 
+def decode_page(response):
+    """The page's text, decoded as the Fed wrote it.
+
+    The Fed's server doesn't name a charset, so `requests` falls back to
+    ISO-8859-1 and turns every curly quote, dash and narrow space of the UTF-8
+    pages into mojibake ("â\\x80\\x99" for "’"). Decode the bytes as UTF-8, and
+    any page that isn't as Windows-1252, the legacy encoding whose curly quotes
+    and fractions ISO-8859-1 has no characters for.
+
+    Some minutes from 2000-2007 hold U+FFFD ("�") where a fraction or
+    apostrophe was: the Fed's own pages carry it, so it is kept as published.
+    """
+    try:
+        return response.content.decode("utf-8")
+    except UnicodeDecodeError:
+        return response.content.decode("cp1252", errors="replace")
+
+
 def fetch_page(url, headers):
     response = requests.get(url, headers=headers, timeout=30)
     if response.ok:
-        return response.text
+        return decode_page(response)
     return None
 
 
@@ -194,10 +212,15 @@ def merge_communications(new_comms, communications, meeting_dates):
         real_dates
     )
 
+    # The sort before the dedup must be stable so a freshly scraped row, first
+    # in the concat, wins over the stored one. The sort after it fixes the
+    # order of a statement and minutes that share a date: pandas' default sort
+    # isn't stable, and swapped them at random, so every run rewrote the file.
     return (
         combined[~superseded]
-        .sort_values("Date", ascending=False)
+        .sort_values("Date", ascending=False, kind="stable")
         .drop_duplicates(subset=["Date", "Type"], keep="first")
+        .sort_values(["Date", "Type"], ascending=[False, True])
         .reset_index(drop=True)[columns]
     )
 

@@ -127,6 +127,43 @@ def test_rescrape_replaces_rather_than_duplicates(existing):
     assert len(merged[merged["Type"] == "Minute"]) == 1
 
 
+
+def test_rescrape_wins_in_a_dataset_of_real_size():
+    """The small fixture above sorts stably by luck: pandas only uses an
+    unstable sort past a few dozen rows, where the stored row could win."""
+    existing = pd.DataFrame(
+        [
+            {"Date": f"{year}-01-28", "Release Date": f"{year}-01-28",
+             "Type": "Statement", "Text": f"{year} statement."}
+            for year in range(1950, 2027)
+        ]
+        + [
+            {"Date": f"{year}-01-28", "Release Date": f"{year}-02-18",
+             "Type": "Minute", "Text": f"{year} minutes."}
+            for year in range(1950, 2027)
+        ]
+    )
+    revised = [
+        {"Date": f"{year}-01-28", "Release Date": f"{year}-01-28",
+         "Type": "Statement", "Text": f"{year} statement, revised."}
+        for year in range(1950, 2027)
+    ]
+    merged = scrape.merge_communications(revised, existing, [])
+
+    statements = merged[merged["Type"] == "Statement"]
+    assert len(statements) == len(revised)
+    assert statements["Text"].str.endswith("revised.").all()
+
+
+def test_real_csv_is_rewritten_byte_for_byte_by_a_no_op_merge():
+    """A run with nothing new must leave communications.csv untouched. The merge used to
+    order a statement and minutes sharing a date at random, so every run
+    rewrote thousands of lines of the published file."""
+    with open(REAL_CSV, "r", encoding="utf-8") as f:
+        on_disk = f.read()
+    merged = scrape.merge_communications([], pd.read_csv(REAL_CSV), [])
+    assert merged.to_csv(index=False) == on_disk
+
 def test_real_csv_survives_a_no_op_merge():
     """The guard that matters most: reconciling the real 467-row dataset with
     nothing new must return it intact. Synthetic fixtures cannot model its
@@ -210,3 +247,43 @@ def test_main_reconciles_on_every_run(monkeypatch):
     scrape.main()
 
     assert calls == [([], ["2026-09-17"])]
+
+
+def fake_response(body, content_type):
+    response = scrape.requests.Response()
+    response.status_code = 200
+    response._content = body
+    response.headers["Content-Type"] = content_type
+    return response
+
+
+def test_pages_without_a_charset_are_read_as_utf8():
+    """The Fed's server names no charset, which `requests` reads as ISO-8859-1:
+    that turned every curly quote and narrow space in the corpus into mojibake."""
+    body = "rate by 1/4 percentage point to the Committee’s goals".encode("utf-8")
+    text = scrape.decode_page(fake_response(body, "text/html"))
+    assert text == "rate by 1/4 percentage point to the Committee’s goals"
+
+
+def test_a_page_that_is_not_utf8_is_read_as_windows_1252():
+    body = "the Committee’s target of 5¼ percent".encode("cp1252")
+    text = scrape.decode_page(fake_response(body, "text/html"))
+    assert text == "the Committee’s target of 5¼ percent"
+
+
+# UTF-8 bytes read as ISO-8859-1: a lead byte, then one to three continuation
+# bytes, each shown as one Latin-1 character. "â\x80\x99" is a mangled "’".
+MOJIBAKE = (
+    r"[\u00c2-\u00df][\u0080-\u00bf]"
+    r"|[\u00e0-\u00ef][\u0080-\u00bf]{2}"
+    r"|[\u00f0-\u00f4][\u0080-\u00bf]{3}"
+)
+
+
+def test_real_csv_has_no_mojibake():
+    """The corpus was repaired in December 2026, after the Fed's pages had been
+    read as ISO-8859-1 for years. A page decoded wrongly again would show up
+    here before it is published."""
+    df = pd.read_csv(REAL_CSV)
+    garbled = df.loc[df["Text"].fillna("").str.contains(MOJIBAKE, regex=True), "Release Date"]
+    assert garbled.empty, f"mojibake in rows released on {sorted(garbled)[:5]}"
