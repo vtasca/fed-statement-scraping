@@ -21,21 +21,30 @@ jobs:
     - name: Check out this repo
       uses: actions/checkout@v4
 
+    # A T+1 date counts for CATCH_UP_DAYS days, not just on the day itself.
+    # GitHub starts scheduled runs late, sometimes past midnight UTC, so a run
+    # meant for one day can begin on the next: matching only today let the
+    # December 2026 statement go unscraped. The window also retries a run that
+    # failed. Running again on a day with nothing new costs one page fetch.
     - name: Check if today is a scrape day (T+1 after FOMC release)
       id: check
+      env:
+        CATCH_UP_DAYS: 3
       run: |
         TODAY=$(date -u +%Y-%m-%d)
-        if grep -q "^${TODAY}$" release_calendar.txt 2>/dev/null; then
+        WINDOW_START=$(date -u -d "$TODAY - $((CATCH_UP_DAYS - 1)) days" +%Y-%m-%d)
+        if grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' release_calendar.txt 2>/dev/null \
+            | awk -v from="$WINDOW_START" -v to="$TODAY" '$0 >= from && $0 <= to { found = 1 } END { exit !found }'; then
           echo "run_scraper=true" >> $GITHUB_OUTPUT
-          echo "::notice::Today ($TODAY) is a release calendar T+1 day; will run scraper."
+          echo "::notice::A T+1 date falls between $WINDOW_START and $TODAY; will run scraper."
           RUN_LABEL=Yes
         else
           echo "run_scraper=false" >> $GITHUB_OUTPUT
-          echo "::notice::Today ($TODAY) is not in release_calendar.txt; skipping scrape."
+          echo "::notice::No T+1 date between $WINDOW_START and $TODAY in release_calendar.txt; skipping scrape."
           RUN_LABEL=No
         fi
         echo "## Scrape decision" >> $GITHUB_STEP_SUMMARY
-        echo "- **Date:** $TODAY" >> $GITHUB_STEP_SUMMARY
+        echo "- **Date:** $TODAY (T+1 dates from $WINDOW_START count)" >> $GITHUB_STEP_SUMMARY
         echo "- **Run scraper:** $RUN_LABEL" >> $GITHUB_STEP_SUMMARY
 
     - name: Set up Python
@@ -53,6 +62,12 @@ jobs:
       if: steps.check.outputs.run_scraper == 'true'
       run: python scrape.py
 
+    # Runs before the commit and the Hugging Face push, so a truncated,
+    # malformed or garbled scrape fails the job instead of being published.
+    - name: Verify the dataset
+      if: steps.check.outputs.run_scraper == 'true'
+      run: python -m pytest -q
+
     - name: Commit and push if changed
       if: steps.check.outputs.run_scraper == 'true'
       run: |-
@@ -62,15 +77,17 @@ jobs:
         git commit -m "Latest data: $(date -u)" || echo "No changes to commit"
         git push
 
+    # Only master publishes: the workflow runs on a push to any branch, and a
+    # branch's unreviewed data must not reach the Hugging Face dataset.
     - name: Install Git LFS
-      if: steps.check.outputs.run_scraper == 'true'
+      if: steps.check.outputs.run_scraper == 'true' && github.ref == 'refs/heads/master'
       run: |-
         sudo apt-get update
         sudo apt-get install -y git-lfs
         git lfs install
 
     - name: Push data to Hugging Face
-      if: steps.check.outputs.run_scraper == 'true'
+      if: steps.check.outputs.run_scraper == 'true' && github.ref == 'refs/heads/master'
       run: |-
         if [ -z "$HF_TOKEN" ]; then
           echo "::notice::HF_TOKEN not set; skipping Hugging Face push"
